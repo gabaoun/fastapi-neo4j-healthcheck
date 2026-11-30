@@ -25,6 +25,9 @@ jobs:
           python -m pip install --upgrade pip
           pip install .[test]
 
-      - name: Run Pytest
+      - name: Lint
+        run: ruff check .
+
+      - name: Run Pytest with coverage
         run: |
-          pytest
+          pytest --cov=fastapi_neo4j_healthcheck --cov-report=term-missing --cov-fail-under=100
