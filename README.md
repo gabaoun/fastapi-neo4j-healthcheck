@@ -5,7 +5,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![CI Status](https://github.com/gabaoun/fastapi-neo4j-healthcheck/actions/workflows/ci.yml/badge.svg)](https://github.com/gabaoun/fastapi-neo4j-healthcheck/actions)
 
-Production-grade, zero-overhead Neo4j health check endpoint for [FastAPI](https://fastapi.tiangolo.com/) applications with Kubernetes liveness/readiness probe support.
+Lightweight Neo4j readiness endpoint for [FastAPI](https://fastapi.tiangolo.com/).
 
 ## Features
 
@@ -72,10 +72,14 @@ app.include_router(
 from fastapi import FastAPI
 from fastapi_neo4j_healthcheck import create_neo4j_health_router
 
-def get_db_driver():
-    return current_app_state.neo4j_driver
-
 app = FastAPI()
+
+
+def get_db_driver():
+    # Resolved on every request, e.g. a driver created in the app lifespan
+    return app.state.neo4j_driver
+
+
 app.include_router(
     create_neo4j_health_router(driver_provider=get_db_driver)
 )
@@ -105,20 +109,19 @@ app.include_router(
   "latency_ms": 3001.12,
   "details": {
     "connected": false,
-    "error": "ServiceUnavailable: Could not perform discovery for database 'neo4j'"
+    "error": "ServiceUnavailable"
   }
 }
 ```
 
+By default only the exception class name is returned, because raw driver messages can leak
+host, port and database names to unauthenticated callers. The full error is logged with
+`logging` (logger `fastapi_neo4j_healthcheck.health`, with traceback). To include the raw
+message in the response (e.g. on an internal-only endpoint), pass `expose_errors=True`.
+
 ## Kubernetes Readiness Probe Configuration
 
 ```yaml
-livenessProbe:
-  httpGet:
-    path: /health/neo4j
-    port: 8000
-  initialDelaySeconds: 5
-  periodSeconds: 10
 readinessProbe:
   httpGet:
     path: /health/neo4j
@@ -126,6 +129,11 @@ readinessProbe:
   initialDelaySeconds: 2
   periodSeconds: 5
 ```
+
+Use this endpoint as a **readiness** probe only. Do not point a `livenessProbe` at it: a
+database outage would make Kubernetes restart every healthy pod, which does not fix the
+database and turns a partial outage into a full one. Liveness should only check that the
+process itself is responsive (for example a separate endpoint that does not touch Neo4j).
 
 ## License
 
