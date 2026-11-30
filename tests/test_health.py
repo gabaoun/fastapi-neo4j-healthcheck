@@ -1,6 +1,8 @@
 import asyncio
+import logging
+import threading
+
 import pytest
-from unittest.mock import AsyncMock, MagicMock
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
@@ -50,7 +52,8 @@ async def test_async_driver_unhealthy():
 
     assert result["status"] == "unhealthy"
     assert result["details"]["connected"] is False
-    assert "Database connection refused" in result["details"]["error"]
+    assert result["details"]["error"] == "RuntimeError"
+    assert "refused" not in str(result)
 
 
 @pytest.mark.asyncio
@@ -61,6 +64,7 @@ async def test_async_driver_timeout():
 
     assert result["status"] == "unhealthy"
     assert result["details"]["connected"] is False
+    assert result["details"]["error"] == "TimeoutError"
 
 
 @pytest.mark.asyncio
@@ -81,13 +85,16 @@ async def test_sync_driver_unhealthy():
 
     assert result["status"] == "unhealthy"
     assert result["details"]["connected"] is False
-    assert "Neo4j node unreachable" in result["details"]["error"]
+    assert result["details"]["error"] == "ConnectionError"
+    assert "unreachable" not in str(result)
 
 
 @pytest.mark.asyncio
 async def test_callable_driver_provider():
     driver = MockAsyncDriver(should_succeed=True)
-    provider = lambda: driver
+    def provider():
+        return driver
+
     checker = Neo4jHealthCheck(driver_provider=provider)
     result = await checker.check_health()
 
@@ -122,3 +129,140 @@ async def test_router_integration_unhealthy():
         assert response.status_code == 503
         data = response.json()
         assert data["status"] == "unhealthy"
+
+
+class AsyncVerifyOnlyDriver:
+    def __init__(self, fail=False):
+        self.fail = fail
+
+    async def verify_connectivity(self):
+        if self.fail:
+            raise RuntimeError("bolt://secret-host:7687 refused")
+
+
+class SyncVerifyOnlyDriver:
+    def __init__(self, fail=False):
+        self.fail = fail
+
+    def verify_connectivity(self):
+        if self.fail:
+            raise OSError("secret-host:7687 refused")
+
+
+class BlockingSyncDriver:
+    def __init__(self):
+        self.release = threading.Event()
+
+    def execute_query(self, query, database_=None):
+        self.release.wait(timeout=5)
+        return []
+
+
+@pytest.mark.asyncio
+async def test_no_driver():
+    result = await Neo4jHealthCheck(driver_provider=None).check_health()
+    assert result["status"] == "unhealthy"
+    assert result["database"] == "default"
+    assert result["details"] == {"connected": False, "error": "No driver provided"}
+
+
+@pytest.mark.asyncio
+async def test_async_verify_connectivity_healthy():
+    result = await Neo4jHealthCheck(AsyncVerifyOnlyDriver()).check_health()
+    assert result["status"] == "healthy"
+
+
+@pytest.mark.asyncio
+async def test_async_verify_connectivity_unhealthy():
+    result = await Neo4jHealthCheck(AsyncVerifyOnlyDriver(fail=True)).check_health()
+    assert result["status"] == "unhealthy"
+    assert result["details"]["error"] == "RuntimeError"
+
+
+@pytest.mark.asyncio
+async def test_sync_verify_connectivity_healthy():
+    result = await Neo4jHealthCheck(SyncVerifyOnlyDriver()).check_health()
+    assert result["status"] == "healthy"
+
+
+@pytest.mark.asyncio
+async def test_sync_verify_connectivity_unhealthy():
+    result = await Neo4jHealthCheck(SyncVerifyOnlyDriver(fail=True)).check_health()
+    assert result["status"] == "unhealthy"
+    assert result["details"]["error"] == "OSError"
+
+
+@pytest.mark.asyncio
+async def test_bad_driver_type():
+    result = await Neo4jHealthCheck(driver_provider=object()).check_health()
+    assert result["status"] == "unhealthy"
+    assert result["details"]["error"] == "ValueError"
+
+
+@pytest.mark.asyncio
+async def test_sync_driver_timeout():
+    driver = BlockingSyncDriver()
+    checker = Neo4jHealthCheck(driver_provider=driver, timeout=0.1)
+    try:
+        result = await checker.check_health()
+    finally:
+        driver.release.set()
+    assert result["status"] == "unhealthy"
+    assert result["details"]["error"] == "TimeoutError"
+
+
+@pytest.mark.asyncio
+async def test_hung_sync_check_does_not_starve_default_executor():
+    driver = BlockingSyncDriver()
+    checker = Neo4jHealthCheck(driver_provider=driver, timeout=0.05)
+    try:
+        await checker.check_health()
+        loop = asyncio.get_running_loop()
+        value = await asyncio.wait_for(loop.run_in_executor(None, lambda: 42), timeout=1)
+    finally:
+        driver.release.set()
+    assert value == 42
+
+
+@pytest.mark.asyncio
+async def test_expose_errors_returns_message():
+    driver = MockAsyncDriver(should_succeed=False)
+    result = await Neo4jHealthCheck(driver, expose_errors=True).check_health()
+    assert result["details"]["error"] == "Database connection refused"
+
+
+@pytest.mark.asyncio
+async def test_expose_errors_falls_back_to_class_name():
+    driver = MockAsyncDriver(should_succeed=True, delay=0.5)
+    result = await Neo4jHealthCheck(driver, timeout=0.05, expose_errors=True).check_health()
+    assert result["details"]["error"] == "TimeoutError"
+
+
+@pytest.mark.asyncio
+async def test_full_error_is_logged(caplog):
+    driver = MockAsyncDriver(should_succeed=False)
+    with caplog.at_level(logging.ERROR, logger="fastapi_neo4j_healthcheck.health"):
+        await Neo4jHealthCheck(driver).check_health()
+    record = caplog.records[-1]
+    assert record.exc_info is not None
+    assert "Database connection refused" in str(record.exc_info[1])
+
+
+@pytest.mark.asyncio
+async def test_router_hides_error_details_by_default():
+    app = FastAPI()
+    app.include_router(create_neo4j_health_router(MockAsyncDriver(should_succeed=False)))
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        body = (await client.get("/healthcheck")).json()
+    assert body["details"]["error"] == "RuntimeError"
+
+
+@pytest.mark.asyncio
+async def test_router_expose_errors():
+    app = FastAPI()
+    app.include_router(
+        create_neo4j_health_router(MockAsyncDriver(should_succeed=False), expose_errors=True)
+    )
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        body = (await client.get("/healthcheck")).json()
+    assert body["details"]["error"] == "Database connection refused"
