@@ -266,3 +266,40 @@ async def test_router_expose_errors():
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         body = (await client.get("/healthcheck")).json()
     assert body["details"]["error"] == "Database connection refused"
+
+
+@pytest.mark.asyncio
+async def test_liveness_not_registered_by_default():
+    app = FastAPI()
+    app.include_router(create_neo4j_health_router(MockAsyncDriver()))
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        assert (await client.get("/livez")).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_liveness_ok_even_when_neo4j_is_down():
+    driver = MockAsyncDriver(should_succeed=False)
+    app = FastAPI()
+    app.include_router(create_neo4j_health_router(driver, liveness_prefix="/livez"))
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        live = await client.get("/livez")
+        ready = await client.get("/healthcheck")
+    assert live.status_code == 200
+    assert live.json() == {"status": "alive"}
+    assert ready.status_code == 503
+
+
+@pytest.mark.asyncio
+async def test_liveness_does_not_call_the_driver():
+    calls = []
+
+    class CountingDriver(MockAsyncDriver):
+        async def execute_query(self, query, database_=None):
+            calls.append(query)
+            return await super().execute_query(query, database_)
+
+    app = FastAPI()
+    app.include_router(create_neo4j_health_router(CountingDriver(), liveness_prefix="/livez"))
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        await client.get("/livez")
+    assert calls == []

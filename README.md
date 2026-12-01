@@ -133,7 +133,29 @@ readinessProbe:
 Use this endpoint as a **readiness** probe only. Do not point a `livenessProbe` at it: a
 database outage would make Kubernetes restart every healthy pod, which does not fix the
 database and turns a partial outage into a full one. Liveness should only check that the
-process itself is responsive (for example a separate endpoint that does not touch Neo4j).
+process itself is responsive. For that, pass `liveness_prefix` and the router registers a
+separate endpoint that never touches Neo4j:
+
+```python
+app.include_router(
+    create_neo4j_health_router(
+        driver_provider=driver,
+        prefix="/health/neo4j",
+        liveness_prefix="/livez",
+    )
+)
+```
+
+```yaml
+livenessProbe:
+  httpGet:
+    path: /livez
+    port: 8000
+  periodSeconds: 10
+```
+
+`/livez` returns `200 {"status": "alive"}` while the process can serve a request. It is
+off by default (`liveness_prefix=None`).
 
 ## License
 

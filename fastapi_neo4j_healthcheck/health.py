@@ -121,6 +121,7 @@ def create_neo4j_health_router(
     timeout: float = 3.0,
     unhealthy_status_code: int = status.HTTP_503_SERVICE_UNAVAILABLE,
     expose_errors: bool = False,
+    liveness_prefix: Optional[str] = None,
 ) -> APIRouter:
     """
     Creates a FastAPI APIRouter containing Neo4j health check endpoint.
@@ -132,6 +133,9 @@ def create_neo4j_health_router(
     :param timeout: Maximum response timeout in seconds.
     :param unhealthy_status_code: HTTP status code when connection fails.
     :param expose_errors: Include the raw exception message in the response (default: False).
+    :param liveness_prefix: Optional path for a separate liveness endpoint (default: None, not
+        registered). It answers 200 as long as the process can serve a request and never touches
+        Neo4j, so a database outage does not make Kubernetes restart healthy pods.
     :return: Configured FastAPI APIRouter.
     """
     router = APIRouter(tags=tags or ["Health"])
@@ -152,5 +156,11 @@ def create_neo4j_health_router(
             else checker.unhealthy_status_code
         )
         return JSONResponse(content=result, status_code=status_code)
+
+    if liveness_prefix is not None:
+
+        @router.get(liveness_prefix)
+        async def liveness():
+            return JSONResponse(content={"status": "alive"}, status_code=status.HTTP_200_OK)
 
     return router
