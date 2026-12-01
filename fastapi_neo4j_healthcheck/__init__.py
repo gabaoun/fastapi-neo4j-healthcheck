@@ -4,4 +4,4 @@ from fastapi_neo4j_healthcheck.health import (
 )
 
 __all__ = ["Neo4jHealthCheck", "create_neo4j_health_router"]
-__version__ = "0.1.1"
+__version__ = "0.2.0"
